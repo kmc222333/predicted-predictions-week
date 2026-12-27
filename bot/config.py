@@ -135,9 +135,9 @@ class Config:
     limit_per_contract: Decimal = Decimal("0.005")
     limit_per_event: Decimal = Decimal("0.005")
     limit_per_cluster: Decimal = Decimal("0.007")
-    limit_total: Decimal = Decimal("0.010")
-    limit_per_day_new: Decimal = Decimal("0.005")
-    after_tier3_total: Decimal = Decimal("0.005")
+    limit_total: Decimal = Decimal("0.10")
+    limit_per_day_new: Decimal = Decimal("0.05")
+    after_tier3_total: Decimal = Decimal("0.05")
     after_tier3_contract: Decimal = Decimal("0.003")
     # circuit breakers (fraction of day-open equity)
     breaker_1: Decimal = Decimal("0.0008")
@@ -157,6 +157,8 @@ class Config:
     r3_bid: Decimal = Decimal("0.995")
     r3_min_tte_hours: float = 12.0
     r4_keep_bid: Decimal = Decimal("0.995")
+    tier3_flatten_bid: Decimal = Decimal("0.992")  # tier-3: close positions bidding below this
+    tier3_flatten_raw: Decimal = Decimal("-0.0040")  # tier-3 + raw day return <= this: close everything
 
     @property
     def has_credentials(self) -> bool:

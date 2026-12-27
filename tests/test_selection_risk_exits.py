@@ -159,8 +159,8 @@ class TestRisk(unittest.TestCase):
     def test_limits_scale_after_one_tier3(self):
         std, after = self.rm.limits_for(0), self.rm.limits_for(1)
         self.assertEqual((std.per_contract, std.per_event, std.per_cluster, std.total, std.per_day_new),
-                         (D("0.005"), D("0.005"), D("0.007"), D("0.010"), D("0.005")))
-        self.assertEqual((after.per_contract, after.total), (D("0.003"), D("0.005")))
+                         (D("0.005"), D("0.005"), D("0.007"), D("0.10"), D("0.05")))
+        self.assertEqual((after.per_contract, after.total), (D("0.003"), D("0.05")))
 
     def test_max_notional_picks_the_binding_cap(self):
         allowed, binding = self.rm.max_notional(self.snap, [], symbol="A", event_key="e", cluster_key="c")
@@ -173,14 +173,33 @@ class TestRisk(unittest.TestCase):
         same_cluster = [make_position("C", qty="650", event_key="e2", cluster_key="c")]
         self.assertEqual(self.rm.max_notional(self.snap, same_cluster, symbol="A", event_key="e", cluster_key="c")[0],
                          D("79.25"), "650 shares @ 0.955 = 620.75 used of the 700 cluster cap")
-        total = [make_position(f"S{i}", qty="1100", event_key=f"e{i}", cluster_key=f"c{i}") for i in range(9)]
+        total = [make_position(f"S{i}", qty="1100", event_key=f"e{i}", cluster_key=f"c{i}") for i in range(12)]
         self.assertEqual(self.rm.max_notional(self.snap, total, symbol="A", event_key="e", cluster_key="c")[1], "total")
-        day = RiskSnapshot.fresh(EQ, new_exposure_today=D("495"))
+        day = RiskSnapshot.fresh(EQ, new_exposure_today=D("4995"))
         self.assertEqual(self.rm.max_notional(day, [], symbol="A", event_key="e", cluster_key="c"), (D("5"), "day"))
         self.assertEqual(self.rm.max_notional(day, [], symbol="A", event_key="e", cluster_key="c", skip_day_cap=True), (D("500"), "contract"))
         halved = self.rm.max_notional(self.snap, [], symbol="A", event_key="e", cluster_key="c", size_multiplier=D("0.5"))
         self.assertEqual(halved[0], D("250"))
         self.assertEqual(self.rm.max_notional(self.snap, total + total[:3], symbol="A", event_key="e", cluster_key="c"), (D("0"), "total"))
+
+    def test_open_orders_reserve_exposure_and_day_capacity(self):
+        resting = [{"symbol": "A", "side": "buy", "qty": "400", "filled_qty": "0",
+                    "limit_price": "0.95", "event_key": "e", "cluster_key": "c",
+                    "created_at": "2026-12-27T10:00:00.000Z"}]
+        allowed, binding = self.rm.max_notional(self.snap, [], symbol="A", event_key="e",
+                                                cluster_key="c", open_orders=resting)
+        self.assertEqual(allowed, D("120"), "400 resting @0.95 = 380 of the 500 contract cap")
+        # Day cap: 4700 filled today + 380 resting today leaves 5000-5080 < 0.
+        snap = RiskSnapshot.fresh(EQ, new_exposure_today=D("4700"))
+        allowed, binding = self.rm.max_notional(snap, [], symbol="B", event_key="e2",
+                                                cluster_key="c2", open_orders=resting)
+        self.assertEqual((allowed, binding), (D("0"), "day"))
+        # A resting sell and an Engine C micro buy reserve nothing.
+        others = [{"symbol": "A", "side": "sell", "qty": "400", "limit_price": "0.95"},
+                  {"symbol": "A", "side": "buy", "engine": "C", "qty": "400", "limit_price": "0.95"}]
+        allowed, _ = self.rm.max_notional(self.snap, [], symbol="A", event_key="e",
+                                          cluster_key="c", open_orders=others)
+        self.assertEqual(allowed, D("500"))
 
     def test_breaker_thresholds(self):
         f = RiskManager.level_for
@@ -243,6 +262,12 @@ class TestRisk(unittest.TestCase):
         self.assertTrue(second.permanent_stop_now, "a second tier-3 day stops regular entries for good")
         first = self.rm.evaluate(self._snap_with(realized_today=D("-300"), tier3_count=0), [])
         self.assertFalse(first.permanent_stop_now)
+        # Persisted stop survives the day rollover: breaker resets, entries stay off.
+        nxt = self.rm.evaluate(self._snap_with(equity=D("99540"), day_open_equity=D("99540"),
+                                               tier3_count=2, permanent_stop=True, breaker_level=0), [])
+        self.assertFalse(nxt.permanent_stop_now)
+        self.assertTrue(nxt.permanent_stop)
+        self.assertFalse(nxt.new_entries_allowed, "permanent stop must not reset overnight")
 
     def test_profit_lock_and_engine_c_independence(self):
         snap = self._snap_with(equity=D("100110"), high_equity=D("100200"))

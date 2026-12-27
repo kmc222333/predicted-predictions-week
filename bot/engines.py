@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 
-from bot.clock import engine_c_active, parse_iso
+from bot.clock import TRADING, engine_c_active, parse_iso, phase_at
 from bot.config import Config
 from bot.fees import complement_net_space, maker_net_return, taker_fee
 from bot.mapping import MappedContract
@@ -135,6 +135,30 @@ def tte_of(mc: MappedContract, now: datetime) -> float | None:
     return None if end is None else (end - now).total_seconds()
 
 
+def open_buy_exposures(ctx: EngineContext, planned: list[OrderIntent] | None = None) -> list[dict]:
+    """Open regular buy orders (plus this cycle's planned buys) as risk rows.
+
+    Unfilled buys reserve exposure and day-new capacity exactly like filled
+    positions; event/cluster keys come from the contract map when known.
+    Engine C micro buys are excluded, matching micro positions in risk.
+    """
+    rows: list[dict] = []
+    for o in ctx.open_orders:
+        if o.get("side") != "buy" or o.get("engine") == "C":
+            continue
+        mc = ctx.contracts.get(o.get("symbol") or "")
+        rows.append({**o, "event_key": mc.event_key if mc else o.get("event_key", ""),
+                     "cluster_key": mc.cluster_key if mc else o.get("cluster_key", "")})
+    for intent in planned or []:
+        if intent.side != "buy" or intent.engine == "C" or intent.qty is None or intent.limit_price is None:
+            continue
+        mc = ctx.contracts.get(intent.symbol)
+        rows.append({"symbol": intent.symbol, "side": "buy", "qty": intent.qty,
+                     "limit_price": intent.limit_price, "filled_qty": "0",
+                     "event_key": mc.event_key if mc else "", "cluster_key": mc.cluster_key if mc else ""})
+    return rows
+
+
 # ================================================================ Engine A
 class EngineA:
     name = "A"
@@ -205,8 +229,10 @@ class EngineA:
         bid = floor_step(bid, tick)
         if mode in ("aggressive", "degraded"):
             price = max(min(bid + self.config.aggressive_ticks * tick, ask - tick), bid)
-        elif spread <= self.config.tight_spread:
+        elif spread <= self.config.tight_spread and bid + tick < ask:
             price = bid + tick
+        elif spread <= self.config.tight_spread:
+            price = bid  # 1-tick spread: bid + tick would cross, rest at the bid instead
         else:
             price = bid
         price = floor_step(price, tick)
@@ -223,6 +249,14 @@ class EngineA:
         if plan.mode != "maker":
             plan.notes.append(f"engine_a_mode={plan.mode}")
         if not ctx.decision.new_entries_allowed:
+            # Breaker level >= 2 / tier-3 / profit lock / permanent stop:
+            # reduce-only means resting opening buys must not fill into adds.
+            for o in ctx.open_orders:
+                if o.get("side") == "buy" and o.get("engine") != "C":
+                    plan.cancels.append(CancelIntent(o["client_order_id"], o.get("order_id"),
+                                                     "breaker_cancel_open_buys"))
+            if plan.cancels:
+                plan.notes.append(f"breaker_cancelled={len(plan.cancels)}")
             return plan
 
         open_by_symbol = {o["symbol"]: o for o in ctx.open_orders if o.get("side") == "buy"}
@@ -254,7 +288,8 @@ class EngineA:
                 continue
             allowed, binding = self.risk.max_notional(
                 ctx.snapshot, ctx.positions.values(), symbol=symbol, event_key=mc.event_key,
-                cluster_key=mc.cluster_key, size_multiplier=ctx.decision.size_multiplier)
+                cluster_key=mc.cluster_key, size_multiplier=ctx.decision.size_multiplier,
+                open_orders=open_buy_exposures(ctx, plan.orders), now=ctx.now)
             if allowed <= 0:
                 plan.notes.append(f"{symbol}: capped by {binding}")
                 continue
@@ -311,7 +346,8 @@ class EngineB:
             allowed, _ = self.risk.max_notional(
                 ctx.snapshot, ctx.positions.values(), symbol=yes, event_key=ctx.contracts[yes].event_key,
                 cluster_key=ctx.contracts[yes].cluster_key,
-                size_multiplier=ctx.decision.size_multiplier)
+                size_multiplier=ctx.decision.size_multiplier,
+                open_orders=open_buy_exposures(ctx), now=ctx.now)
             allowed = min(allowed, ctx.snapshot.equity * self.config.engine_b_max_notional_frac)
             if allowed <= 0:
                 continue
@@ -394,6 +430,8 @@ class EngineC:
                                                "c_fill_quota_close", position_effect="close",
                                                position_purpose="close"))
             return plan
+        if phase_at(ctx.now) != TRADING:
+            return plan  # NO_NEW_ENTRY / FLATTEN: no new micro buys (closes above still run)
         if any(o.get("engine") == "C" for o in ctx.open_orders):
             return plan
         choice = self._pick(ctx)

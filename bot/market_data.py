@@ -86,7 +86,9 @@ class Book:
         if bid is None or ask is None:
             return False
         age = self.age_seconds(now)
-        if not (-5.0 <= age <= max_age):
+        # Books fetched in a batch can be stamped seconds after the tick began;
+        # allow generous cross-host clock skew, still reject truly stale books.
+        if not (-60.0 <= age <= max_age):
             return False
         if bid <= 0 or ask > 1 or bid >= ask:
             return False
@@ -248,13 +250,19 @@ class MarketDataClient:
             return None
 
     def clob_books(self, token_ids: list[str], now: datetime | None = None) -> dict[str, Book | None]:
-        """Fetch many books at once; ``None`` for any that failed."""
-        now = now or self.clock.now()
+        """Fetch many books at once; ``None`` for any that failed.
+
+        Each book's ``received_at`` is stamped when its own response lands
+        (``clob_book`` reads the clock after the fetch), never with the
+        batch/tick start time: a 60-book batch takes seconds, and stamping
+        every book with the tick start made late books look future-dated.
+        ``now`` is accepted for call-site compatibility and ignored.
+        """
         unique = list(dict.fromkeys(t for t in token_ids if t))
         if not unique:
             return {}
         results: dict[str, Book | None] = {}
-        futures = {self._pool.submit(self.clob_book, token, now): token for token in unique}
+        futures = {self._pool.submit(self.clob_book, token): token for token in unique}
         for future, token in futures.items():
             try:
                 results[token] = future.result()

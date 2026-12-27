@@ -179,6 +179,10 @@ class Runner:
 
         self._refresh_universe(now)
         self._refresh_books(now, venue_positions)
+        # Book batches take seconds; validate ages against the current time,
+        # not the tick start, or late books look future-dated and get dropped.
+        now = max(now, self.clock.now())
+        phase = phase_at(now)
         self._refresh_crypto(now)
         self._refresh_window(now, equity)
 
@@ -211,9 +215,12 @@ class Runner:
             plan.extend(self.engine_a.plan(ctx))
         plan.extend(self.engine_c.plan(ctx))
         exit_intents = self._exit_intents(now, phase, decision, views, ctx)
+        if phase != TRADING:
+            # NO_NEW_ENTRY / FLATTEN: opening intents (incl. Engine C micro
+            # buys) are forbidden; only closes and cancels may proceed.
+            plan.orders = [o for o in plan.orders if o.side == "sell"]
         if phase in (FLATTEN, FLATTEN_RETRY):
             plan.cancels = [CancelIntent(o["client_order_id"], o.get("order_id"), "r4_flatten") for o in ctx.open_orders]
-            plan.orders = [o for o in plan.orders if not o.is_open]
 
         result = CycleResult(phase, equity, decision.level, len(views), len(ctx.open_orders), self._fills_count(),
                              notes=plan.notes)
@@ -564,7 +571,8 @@ class Runner:
         intents: list[OrderIntent] = []
         selling = {o["symbol"] for o in ctx.open_orders if o.get("side") == "sell"}
         for symbol, pos in views.items():
-            if pos.purpose == "micro" and phase == TRADING and not decision.lock_profit:
+            if pos.purpose == "micro" and phase == TRADING and not decision.lock_profit \
+                    and decision.level < 3:
                 continue
             if symbol in selling:
                 continue
@@ -590,6 +598,15 @@ class Runner:
             mark = ex.effective_mark(pos, book, now, self.config.book_max_age)
             if signal is None and decision.lock_profit and pos.purpose != "micro" and phase == TRADING:
                 signal = ex.ExitSignal(symbol, ex.LOCK_PROFIT, "profit lock: close regular positions")
+            if signal is None and decision.level >= 3 and phase == TRADING:
+                # Tier-3: close everything bidding under 0.992; on a raw day
+                # return <= -0.40% close unconditionally.
+                if decision.equity_pct <= self.config.tier3_flatten_raw:
+                    signal = ex.ExitSignal(symbol, ex.BREAKER_REDUCE,
+                                           f"tier3 raw day return {decision.equity_pct} <= {self.config.tier3_flatten_raw}")
+                elif mark is not None and mark < self.config.tier3_flatten_bid:
+                    signal = ex.ExitSignal(symbol, ex.BREAKER_REDUCE,
+                                           f"tier3 bid {mark} < {self.config.tier3_flatten_bid}")
             if signal is None and ex.must_flatten(mark, now, self.config, tte_seconds=tte):
                 signal = ex.ExitSignal(symbol, ex.R4_FLATTEN, "R4 flatten")
             if signal is None:

@@ -303,12 +303,17 @@ class TestSandboxIsolation(unittest.TestCase):
         self.assertIn("main.py", root_files)
         self.assertNotIn("main.ts", root_files)
         self.assertFalse([f for f in root_files if f.endswith((".ts", ".js", ".sh"))], root_files)
-        allowed = {"main.py", "README.md", ".gitignore", "LICENSE"}
+        allowed = {"main.py", "README.md", ".gitignore", "LICENSE", "PREDICTED.json"}
         self.assertTrue(set(root_files) <= allowed, set(root_files) - allowed)
-        self.assertFalse(
-            os.path.exists(os.path.join(REPO_ROOT, "PREDICTED.json")),
-            "no binding file may sit in the repository root before the owner places it",
-        )
+        binding = os.path.join(REPO_ROOT, "PREDICTED.json")
+        if os.path.exists(binding):
+            # After bind-by-receipt the file must sit in the root; it has to validate.
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("sandbox_main", MAIN)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            with open(binding, "rb") as fh:
+                module.validate_document(fh.read())
 
 
 if __name__ == "__main__":

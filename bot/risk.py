@@ -107,6 +107,7 @@ class RiskDecision:
     tier3_triggered: bool = False    # this evaluation moved the day to level 3
     hard_floor_hit: bool = False
     permanent_stop_now: bool = False
+    permanent_stop: bool = False  # persisted stop (snapshot/KV), survives day rollover
     lock_profit: bool = False
     baseline_change: Decimal = ZERO
     baseline_pct: Decimal = ZERO
@@ -117,7 +118,8 @@ class RiskDecision:
 
     @property
     def new_entries_allowed(self) -> bool:
-        return self.level < BREAKER_REDUCE_ONLY and not self.lock_profit and not self.permanent_stop_now
+        return (self.level < BREAKER_REDUCE_ONLY and not self.lock_profit
+                and not self.permanent_stop_now and not self.permanent_stop)
 
     @property
     def size_multiplier(self) -> Decimal:
@@ -132,7 +134,17 @@ class RiskManager:
     def limits_for(self, tier3_count: int) -> Limits:
         return Limits.after_tier3(self.config) if tier3_count >= 1 else Limits.standard(self.config)
 
-    def exposures(self, positions: Iterable[PositionView]) -> dict[str, Decimal]:
+    @staticmethod
+    def _open_buy_notional(order: dict) -> Decimal:
+        """Unfilled notional of one resting buy; sells and micro buys reserve nothing."""
+        if order.get("side") != "buy" or order.get("engine") == "C":
+            return ZERO
+        qty = D(order.get("qty") or "0") - D(order.get("filled_qty") or "0")
+        price = D(order.get("limit_price") or "0")
+        return qty * price if qty > 0 and price > 0 else ZERO
+
+    def exposures(self, positions: Iterable[PositionView],
+                  open_orders: Iterable[dict] = ()) -> dict[str, Decimal]:
         per_contract: dict[str, Decimal] = {}
         per_event: dict[str, Decimal] = {}
         per_cluster: dict[str, Decimal] = {}
@@ -145,15 +157,36 @@ class RiskManager:
             per_event[p.event_key] = per_event.get(p.event_key, ZERO) + e
             per_cluster[p.cluster_key] = per_cluster.get(p.cluster_key, ZERO) + e
             total += e
+        for o in open_orders:
+            # A resting buy can fill at any moment: it reserves the same
+            # contract/event/cluster/total capacity as a filled position.
+            e = self._open_buy_notional(o)
+            if e <= 0:
+                continue
+            per_contract[o.get("symbol", "")] = per_contract.get(o.get("symbol", ""), ZERO) + e
+            per_event[o.get("event_key", "")] = per_event.get(o.get("event_key", ""), ZERO) + e
+            per_cluster[o.get("cluster_key", "")] = per_cluster.get(o.get("cluster_key", ""), ZERO) + e
+            total += e
         return {"contract": per_contract, "event": per_event, "cluster": per_cluster, "total": total}
 
     def max_notional(self, snapshot: RiskSnapshot, positions: Iterable[PositionView], *, symbol: str,
                      event_key: str, cluster_key: str, size_multiplier: Decimal | None = None,
-                     skip_day_cap: bool = False) -> tuple[Decimal, str | None]:
-        """Largest allowed cost basis for a new regular position, and the binding limit's name."""
+                     skip_day_cap: bool = False, open_orders: Iterable[dict] = (),
+                     now=None) -> tuple[Decimal, str | None]:
+        """Largest allowed cost basis for a new regular position, and the binding limit's name.
+
+        ``open_orders`` are resting (and this cycle's planned) buys: their
+        unfilled notional counts against every exposure cap, and the part
+        placed today also counts against the per-day new cap, so a cycle
+        cannot place a full book of $500 orders past the day/total limits
+        before any of them fills.  ``snapshot.new_exposure_today`` already
+        counts today's filled buys, so only the unfilled remainder of
+        today's orders is added (no double count on partial fills).
+        """
         limits = self.limits_for(snapshot.tier3_count)
         mult = snapshot_size_multiplier(snapshot) if size_multiplier is None else size_multiplier
-        ex = self.exposures(positions)
+        open_orders = list(open_orders)
+        ex = self.exposures(positions, open_orders)
         equity = snapshot.day_open_equity or snapshot.equity
         # every cap as a fraction of equity first, dollars once at the end
         caps = {
@@ -163,7 +196,12 @@ class RiskManager:
             "total": (limits.total - ex["total"] / equity) * mult,
         }
         if not skip_day_cap:
-            caps["day"] = limits.per_day_new - snapshot.new_exposure_today / equity
+            today = now.strftime("%Y-%m-%d") if now is not None else None
+            resting_today = sum(
+                (self._open_buy_notional(o) for o in open_orders
+                 if today is None or not o.get("created_at") or str(o["created_at"])[:10] == today),
+                ZERO)
+            caps["day"] = limits.per_day_new - (snapshot.new_exposure_today + resting_today) / equity
         dollars = {name: cap * equity for name, cap in caps.items()}
         allowed = min(dollars.values())
         binding = min(dollars, key=lambda k: (dollars[k], k))
@@ -226,7 +264,8 @@ class RiskManager:
             reasons.append("profit_lock")
         return RiskDecision(
             level=level, tier3_triggered=tier3_triggered, hard_floor_hit=hard_floor,
-            permanent_stop_now=permanent_now, lock_profit=lock_profit, baseline_change=baseline,
+            permanent_stop_now=permanent_now, permanent_stop=snapshot.permanent_stop or permanent_now,
+            lock_profit=lock_profit, baseline_change=baseline,
             baseline_pct=baseline_pct, equity_pct=equity_pct, total_drawdown=total_dd, reasons=reasons,
             stop_override=config.breaker2_stop_cents if level == BREAKER_REDUCE_ONLY else None,
         )
@@ -234,7 +273,8 @@ class RiskManager:
 
 def snapshot_size_multiplier(snapshot: RiskSnapshot) -> Decimal:
     """Size multiplier implied by the snapshot's ratcheted level."""
-    if snapshot.breaker_level >= BREAKER_REDUCE_ONLY or snapshot.halted or snapshot.locked:
+    if snapshot.breaker_level >= BREAKER_REDUCE_ONLY or snapshot.halted or snapshot.locked \
+            or snapshot.permanent_stop:
         return ZERO
     if snapshot.breaker_level == BREAKER_HALVE:
         return D("0.5")

@@ -22,7 +22,9 @@ from bot.clock import SimClock, parse_iso, utc_day
 from bot.config import Config, WINDOW_END, WINDOW_START
 from bot.num import D
 from bot.runner import Runner
+from bot.risk import PositionView, RiskDecision
 from bot.state_store import StateStore
+from tests.support.builders import make_book
 from tests.support.mock_markets import MarketSpec
 from tests.support.mock_server import SimulatedCrash, MockTransport, MockVenue
 
@@ -133,6 +135,33 @@ class TestBaselineWeek(E2EBase):
         self.assertTrue(b_orders, "mispriced Yes/No pairs are taken")
         self.assertTrue(all("b_complement" in o["reason"] for o in b_orders))
         self.assertLessEqual(len(b_orders), 2 * 2 * 7, "at most two complement arbs a day")
+
+
+class TestTier3Flatten(E2EBase):
+    def _intents(self, bid, equity_pct):
+        clock = SimClock(parse_iso("2026-12-28T10:00:00Z"))
+        venue, transport, runner = self.build(clock, state_name=f"state-t3-{bid}-{equity_pct}")
+        now = clock.now()
+        symbol = "SOME_NO.POLYMARKET"
+        runner.books = {symbol: make_book(bid, str(D(bid) + D("0.002")), now=now,
+                                          bid_sizes=("5000", "4000", "3000"))}
+        runner.venue_qty = {symbol: "500"}
+        pos = PositionView(symbol=symbol, qty=D("500"), avg_cost=D("0.99"), baseline_price=D("0.99"),
+                           max_mark=D("0.995"), mark=D(bid))
+        decision = RiskDecision(level=3, equity_pct=D(equity_pct))
+        ctx = type("Ctx", (), {"open_orders": []})()
+        return runner._exit_intents(now, "TRADING", decision, {symbol: pos}, ctx)
+
+    def test_tier3_closes_bid_below_0992(self):
+        intents = self._intents("0.990", "-0.0025")
+        self.assertEqual([(i.side, i.qty) for i in intents], [("sell", D("500"))])
+
+    def test_tier3_keeps_bid_at_or_above_0992(self):
+        self.assertEqual(self._intents("0.995", "-0.0025"), [])
+
+    def test_tier3_raw_return_closes_everything(self):
+        intents = self._intents("0.995", "-0.0041")
+        self.assertEqual([i.side for i in intents], ["sell"])
 
 
 class TestRestart(E2EBase):
@@ -321,7 +350,7 @@ class TestCrashDay(E2EBase):
         total_exposure_seen = max((D(row[0]) for row in runner.store.conn.execute(
             "SELECT exposure FROM cycle_log WHERE exposure IS NOT NULL")), default=D(0))
         self.assertLessEqual(total_exposure_seen, D("100000") * D("0.10") * D("1.01"), "never above the 10% cap")
-        self.assertGreater(total_exposure_seen, D("5000"), "the book was loaded")
+        self.assertGreaterEqual(total_exposure_seen, D("4900"), "the book was loaded to the 5% day cap")
         final = venue.window(WINDOW_START, WINDOW_END)
         self.assertEqual(final["gates"]["liquidations"], 0)
         self.assertEqual(final["gates"]["out_of_class_fills"], 0)

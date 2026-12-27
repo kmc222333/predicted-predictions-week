@@ -52,8 +52,11 @@ def many_candidates(n, now=NOW, spread="0.005"):
     out = []
     for i in range(n):
         bid = D("0.950") + D("0.001") * (i % 20)
-        out.append(make_candidate(now, symbol=f"SYM{i:02d}_NO.POLYMARKET", slug=f"sym-{i}",
-                                  event_id=f"evt_{i}", bid=str(bid), ask=str(bid + D(spread)),
+        symbol = f"SYM{i:02d}_NO.POLYMARKET"
+        out.append(make_candidate(now, symbol=symbol, slug=f"sym-{i}",
+                                  mc=make_mc(symbol=symbol, slug=f"sym-{i}",
+                                             event_id=f"evt_{i}", now=now),
+                                  bid=str(bid), ask=str(bid + D(spread)),
                                   tte_hours=20 + i))
     return out
 
@@ -69,8 +72,8 @@ class TestEngineAPricing(unittest.TestCase):
         self.assertEqual(self.engine.price_for(wide, self.mc, "maker"), D("0.955"))
         tight = make_book("0.955", "0.958", now=NOW)      # spread 0.003
         self.assertEqual(self.engine.price_for(tight, self.mc, "maker"), D("0.956"))
-        penny = make_book("0.955", "0.956", now=NOW)      # spread 0.001 -> bid + tick would cross
-        self.assertIsNone(self.engine.price_for(penny, self.mc, "maker"))
+        penny = make_book("0.955", "0.956", now=NOW)      # 1-tick spread: fall back to the bid
+        self.assertEqual(self.engine.price_for(penny, self.mc, "maker"), D("0.955"))
 
     def test_aggressive_price_is_capped_below_the_ask(self):
         book = make_book("0.955", "0.962", now=NOW)
@@ -100,7 +103,8 @@ class TestEngineAPricing(unittest.TestCase):
         self.assertEqual(self.engine.price_for(book, mc, "aggressive"), D("0.95"),
                          "ask - tick is under the bid: stay at the bid, never below it")
         crossing = make_book("0.95", "0.953", tick="0.01", now=NOW)
-        self.assertIsNone(self.engine.price_for(crossing, mc, "maker"), "bid + tick would cross")
+        self.assertEqual(self.engine.price_for(crossing, mc, "maker"), D("0.95"),
+                         "bid + tick would cross: rest at the bid")
 
 
 class TestEngineAMode(unittest.TestCase):
@@ -159,14 +163,15 @@ class TestEngineAPlan(unittest.TestCase):
         cands = many_candidates(30)
         plan = self.engine.plan(make_ctx(candidates=cands))
         self.assertEqual(plan.mode, "maker")
-        self.assertEqual(len(plan.orders), 18)
+        # Same-cycle planned buys reserve the 5% day-new cap: 10 x $500 max.
+        self.assertEqual(len(plan.orders), 10)
         first = plan.orders[0]
         self.assertEqual((first.side, first.engine, first.purpose, first.order_type, first.time_in_force),
                          ("buy", "A", "open", "limit", "gtc"))
         self.assertEqual(first.limit_price, D("0.950"))
         self.assertEqual(first.qty, D("526.31"), "floor(500 / 0.95) to 0.01 share")
         self.assertEqual(first.position_effect, "open")
-        self.assertEqual({o.symbol for o in plan.orders}, {c.symbol for c in cands[:18]})
+        self.assertEqual({o.symbol for o in plan.orders}, {c.symbol for c in cands[:10]})
 
     def test_tight_spread_posts_bid_plus_tick(self):
         cands = many_candidates(2, spread="0.002")
@@ -206,21 +211,27 @@ class TestEngineAPlan(unittest.TestCase):
         plan = self.engine.plan(ctx)
         self.assertEqual([o.symbol for o in plan.orders], [cands[2].symbol, cands[3].symbol])
 
-        spent = RiskSnapshot.fresh(EQ, new_exposure_today=D("390"))
+        spent = RiskSnapshot.fresh(EQ, new_exposure_today=D("4890"))
         plan = self.engine.plan(make_ctx(candidates=cands, blacklist={cands[0].symbol}, snap=spent))
-        self.assertEqual([o.qty for o in plan.orders], [D("115.66"), D("115.54"), D("115.42")],
-                         "110 dollars of day capacity split across the three open candidates")
-        blocked = RiskSnapshot.fresh(EQ, new_exposure_today=D("499"))
+        self.assertEqual([o.qty for o in plan.orders], [D("115.66")],
+                         "110 dollars of day capacity is reserved by the first planned buy")
+        blocked = RiskSnapshot.fresh(EQ, new_exposure_today=D("4999"))
         plan = self.engine.plan(make_ctx(candidates=cands, blacklist={cands[0].symbol}, snap=blocked))
         self.assertEqual(plan.orders, [], "one dollar of day capacity buys nothing")
 
     def test_no_entries_when_breaker_or_lock_says_so(self):
         cands = many_candidates(5)
-        for dec in (decision(2), decision(3), decision(0, lock_profit=True), decision(0, permanent_stop_now=True)):
+        resting = [a_order(cands[0].symbol, NOW - timedelta(minutes=5)),
+                   {**a_order(cands[1].symbol, NOW - timedelta(minutes=5)), "side": "sell"},
+                   {**a_order(cands[2].symbol, NOW - timedelta(minutes=5)), "engine": "C"}]
+        for dec in (decision(2), decision(3), decision(0, lock_profit=True),
+                    decision(0, permanent_stop_now=True), decision(0, permanent_stop=True)):
             with self.subTest(decision=dec):
-                plan = self.engine.plan(make_ctx(candidates=cands, dec=dec))
+                plan = self.engine.plan(make_ctx(candidates=cands, dec=dec, open_orders=resting))
                 self.assertEqual(plan.orders, [])
-                self.assertEqual(plan.cancels, [])
+                self.assertEqual([c.client_order_id for c in plan.cancels],
+                                 [resting[0]["client_order_id"]],
+                                 "only the regular resting buy is cancelled, not sells/micro")
         halved = self.engine.plan(make_ctx(candidates=cands[:1], dec=decision(1)))
         self.assertEqual(halved.orders[0].qty, D("263.15"), "level 1 halves the size")
 
@@ -358,6 +369,18 @@ class TestEngineC(unittest.TestCase):
         self.assertEqual(len(plan.orders), 1)
         plan = self.engine.plan(make_ctx(self.after, candidates=[cand], window_fills=4, dec=decision(3)))
         self.assertEqual(len(plan.orders), 1)
+
+    def test_no_new_micro_buys_in_no_new_entry_or_flatten(self):
+        for when in ("2027-01-02T21:30:00Z", "2027-01-02T22:15:00Z"):
+            now = parse_iso(when)
+            cand = self._deep(now)
+            plan = self.engine.plan(make_ctx(now, candidates=[cand], window_fills=4))
+            self.assertEqual(plan.orders, [], f"no Engine C buy at {when}")
+            micro = make_position("DEEP_NO.POLYMARKET", qty="51.12", purpose="micro",
+                                  mark="0.975", max_mark="0.978")
+            plan = self.engine.plan(make_ctx(now, candidates=[cand], positions=[micro], window_fills=5))
+            self.assertEqual([o.side for o in plan.orders], ["sell"],
+                             "closing the micro position still runs")
 
     def test_only_ultra_high_probability_deep_books(self):
         low = self._deep(self.after, bid="0.96", ask="0.962")
