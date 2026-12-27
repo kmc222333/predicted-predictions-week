@@ -175,8 +175,8 @@ def run_checks(client: ApiClient, cfg: Config, *, transport=None, repo_root=ROOT
         tagged = int(gates.get("tagged_orders") or 0)
         share = tagged / accepted if accepted else None
         add("tagged_orders", share is None or share >= 0.80, accepted == 0,
-            f"{tagged}/{accepted} = {share:.1%} (needs >= 80%)",
-            "no accepted race order yet", f"{tagged}/{accepted} = {share:.1%}")
+            f"{tagged}/{accepted} (needs >= 80%)",
+            "no accepted race order yet", f"{tagged}/{accepted}")
         add("window_fills", int(gates.get("window_fills") or 0) >= 10, True,
             "", f"{gates.get('window_fills')} so far (needs 10 by the deadline)", str(gates.get("window_fills")))
         add("out_of_class", int(gates.get("out_of_class_fills") or 0) == 0, False,
